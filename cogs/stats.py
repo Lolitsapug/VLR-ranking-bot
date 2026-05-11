@@ -8,6 +8,7 @@ from discord.ext import commands
 
 from cogs.lobby import LobbyCog, has_gated_role
 from db import Database
+from elo import compute_elo_updates
 from rating import (
     PlayerStats,
     TrackerRow,
@@ -162,7 +163,30 @@ class StatsCog(commands.Cog):
             external_id=match.external_id,
             source="tracker",
             guild_id=interaction.guild_id,
+            score_a=match.score_a,
+            score_b=match.score_b,
         )
+
+        # Compute and persist ELO updates for all 10 players.
+        player_ids = [r[0] for r in rows]
+        teams = [r[1] or "A" for r in rows]
+        match_player_stats = [r[2] for r in rows]
+        current_elos = [self.db.get_player_elo(pid) for pid in player_ids]
+        league_avg = self.db.league_avg_adr()
+        elo_updates = compute_elo_updates(
+            player_ids=player_ids,
+            teams=teams,
+            elos=current_elos,
+            match_stats=match_player_stats,
+            league_avg_adr=league_avg,
+            score_a=match.score_a,
+            score_b=match.score_b,
+        )
+        self.db.apply_elo_updates(match_id, elo_updates)
+        elo_by_player = {u.player_id: u for u in elo_updates}
+
+        winning_team = "A" if match.score_a > match.score_b else ("B" if match.score_b > match.score_a else None)
+        outcome_label = f"Team {'A' if winning_team == 'A' else 'B'} won" if winning_team else "Draw"
 
         embed = discord.Embed(
             title=f"Match #{match_id} imported",
@@ -183,6 +207,26 @@ class StatsCog(commands.Cog):
                 name=f"Unclaimed ({len(placeholder_summary)})",
                 value="\n".join(placeholder_summary)
                 + "\n\n_Players can run `/claim <Riot ID>` to attach their Discord later._",
+                inline=False,
+            )
+
+        # ELO changes summary
+        elo_lines: list[str] = []
+        for ip in match.players:
+            existing = self.db.player_by_riot(ip.riot_id)
+            if existing is None:
+                continue
+            u = elo_by_player.get(existing["id"])
+            if u is None:
+                continue
+            sign = "+" if u.delta >= 0 else ""
+            elo_lines.append(
+                f"`{ip.riot_id}` ({ip.team}) {u.elo_before:.0f} → **{u.elo_after:.0f}** ({sign}{u.delta:.1f})"
+            )
+        if elo_lines:
+            embed.add_field(
+                name=f"ELO Changes — {outcome_label}",
+                value="\n".join(elo_lines),
                 inline=False,
             )
 
@@ -419,6 +463,106 @@ class StatsCog(commands.Cog):
         if footer_bits:
             embed.set_footer(text=" • ".join(footer_bits))
         await interaction.response.send_message(embed=embed)
+
+
+    @app_commands.command(name="elo-leaderboard", description="Top players by ELO rating.")
+    @app_commands.describe(
+        min_matches="Minimum matches played to appear (default 0)",
+        include_unclaimed="Include placeholder rows for unclaimed Riot IDs (default true)",
+    )
+    @app_commands.guild_only()
+    async def elo_leaderboard(
+        self,
+        interaction: discord.Interaction,
+        min_matches: int = 0,
+        include_unclaimed: bool = True,
+    ):
+        rows = self.db.elo_leaderboard(min_matches=min_matches, include_unclaimed=include_unclaimed)
+        if not rows:
+            await interaction.response.send_message("No players qualify yet.", ephemeral=True)
+            return
+        lines = []
+        for i, r in enumerate(rows[:25], start=1):
+            tag = "" if r["claimed"] else " *(unclaimed)*"
+            lines.append(
+                f"`{i:>2}.` **{r['display_name']}**{tag} — `{r['elo']:.0f}` ELO  "
+                f"({r['match_count']} match{'es' if r['match_count'] != 1 else ''})"
+            )
+        embed = discord.Embed(
+            title="ELO Leaderboard",
+            description="\n".join(lines),
+            color=0xFA4454,
+        )
+        footer_bits = []
+        if min_matches:
+            footer_bits.append(f"min matches: {min_matches}")
+        if not include_unclaimed:
+            footer_bits.append("claimed only")
+        footer_bits.append("Base ELO: 1000")
+        embed.set_footer(text=" • ".join(footer_bits))
+        await interaction.response.send_message(embed=embed)
+
+
+    @app_commands.command(
+        name="reset-leaderboard",
+        description="[ADMIN] Delete all matches and reset every player's ELO to 1000.",
+    )
+    @app_commands.guild_only()
+    async def reset_leaderboard(self, interaction: discord.Interaction):
+        if not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Must be used in a server.", ephemeral=True)
+            return
+        gated_role = self.db.get_gated_role(interaction.guild_id)
+        if not has_gated_role(interaction.user, gated_role):
+            await interaction.response.send_message(
+                "You don't have the role required to reset the leaderboard.", ephemeral=True
+            )
+            return
+
+        view = _ConfirmResetView(interaction.user.id)
+        await interaction.response.send_message(
+            "**Are you sure?** This will permanently delete **all matches and stats** "
+            "and reset every player's ELO to 1000. This cannot be undone.",
+            view=view,
+            ephemeral=True,
+        )
+        await view.wait()
+        if not view.confirmed:
+            await interaction.edit_original_response(content="Reset cancelled.", view=None)
+            return
+
+        matches_deleted, players_reset = self.db.reset_leaderboard()
+        await interaction.edit_original_response(
+            content=(
+                f"Leaderboard reset. Deleted **{matches_deleted}** match(es) and "
+                f"reset ELO for **{players_reset}** player(s)."
+            ),
+            view=None,
+        )
+
+
+class _ConfirmResetView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=30)
+        self.author_id = author_id
+        self.confirmed = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("Not your confirmation.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Yes, reset everything", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.confirmed = True
+        await interaction.response.defer()
+        self.stop()
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.stop()
 
 
 async def setup(bot: commands.Bot, db: Database) -> None:

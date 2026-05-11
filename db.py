@@ -2,6 +2,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+from elo import DEFAULT_ELO, EloUpdate
 from rating import PlayerStats, TrackerRow, aggregate_career, vlr_rating
 
 SCHEMA = """
@@ -13,7 +14,8 @@ CREATE TABLE IF NOT EXISTS players (
     discord_id   INTEGER UNIQUE,
     riot_id      TEXT NOT NULL,
     display_name TEXT NOT NULL,
-    claimed_at   TEXT  -- when a Discord user linked this Riot ID (NULL = unclaimed)
+    claimed_at   TEXT,  -- when a Discord user linked this Riot ID (NULL = unclaimed)
+    elo          REAL NOT NULL DEFAULT 1000
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_players_riot_id_nocase
@@ -27,7 +29,9 @@ CREATE TABLE IF NOT EXISTS matches (
     notes       TEXT,
     external_id TEXT UNIQUE,  -- Tracker match UUID, lets us dedupe imports
     source      TEXT,         -- 'manual' or 'tracker'
-    guild_id    INTEGER       -- which Discord guild this match was imported from
+    guild_id    INTEGER,      -- which Discord guild this match was imported from
+    score_a     INTEGER,      -- rounds won by Team A (Red)
+    score_b     INTEGER       -- rounds won by Team B (Blue)
 );
 
 CREATE TABLE IF NOT EXISTS match_stats (
@@ -52,6 +56,8 @@ CREATE TABLE IF NOT EXISTS match_stats (
     mk INTEGER,
     rank_name TEXT,        -- e.g. "Immortal 1" at match time
     rank_tier INTEGER,     -- e.g. 24 (numeric tier from Tracker)
+    elo_before REAL,       -- player ELO before this match
+    elo_after  REAL,       -- player ELO after this match
     PRIMARY KEY (match_id, player_id)
 );
 
@@ -83,6 +89,23 @@ class Database:
     def _init(self) -> None:
         with self.conn() as c:
             c.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after initial schema deployment."""
+        migrations = [
+            "ALTER TABLE players ADD COLUMN elo REAL NOT NULL DEFAULT 1000",
+            "ALTER TABLE matches ADD COLUMN score_a INTEGER",
+            "ALTER TABLE matches ADD COLUMN score_b INTEGER",
+            "ALTER TABLE match_stats ADD COLUMN elo_before REAL",
+            "ALTER TABLE match_stats ADD COLUMN elo_after REAL",
+        ]
+        with self.conn() as c:
+            for sql in migrations:
+                try:
+                    c.execute(sql)
+                except sqlite3.OperationalError:
+                    pass  # column already exists
 
     # ---------- players ----------
 
@@ -223,6 +246,65 @@ class Database:
                 (display_name, player_id, display_name),
             )
 
+    # ---------- elo ----------
+
+    def get_player_elo(self, player_id: int) -> float:
+        with self.conn() as c:
+            row = c.execute("SELECT elo FROM players WHERE id = ?", (player_id,)).fetchone()
+            return row["elo"] if row else DEFAULT_ELO
+
+    def get_elo_for_discord(self, discord_id: int) -> float:
+        with self.conn() as c:
+            row = c.execute(
+                "SELECT elo FROM players WHERE discord_id = ?", (discord_id,)
+            ).fetchone()
+            return row["elo"] if row else DEFAULT_ELO
+
+    def apply_elo_updates(self, match_id: int, updates: list[EloUpdate]) -> None:
+        with self.conn() as c:
+            for u in updates:
+                c.execute("UPDATE players SET elo = ? WHERE id = ?", (u.elo_after, u.player_id))
+                c.execute(
+                    """
+                    UPDATE match_stats SET elo_before = ?, elo_after = ?
+                    WHERE match_id = ? AND player_id = ?
+                    """,
+                    (u.elo_before, u.elo_after, match_id, u.player_id),
+                )
+
+    def elo_leaderboard(
+        self, min_matches: int = 0, include_unclaimed: bool = True
+    ) -> list[dict]:
+        with self.conn() as c:
+            rows = c.execute(
+                """
+                SELECT p.id, p.discord_id, p.riot_id, p.display_name, p.claimed_at, p.elo,
+                       COUNT(DISTINCT ms.match_id) AS match_count
+                FROM players p
+                LEFT JOIN match_stats ms ON ms.player_id = p.id
+                GROUP BY p.id
+                """
+            ).fetchall()
+        out = []
+        for row in rows:
+            if not include_unclaimed and row["discord_id"] is None:
+                continue
+            if row["match_count"] < min_matches:
+                continue
+            out.append(
+                {
+                    "player_id": row["id"],
+                    "discord_id": row["discord_id"],
+                    "display_name": row["display_name"],
+                    "riot_id": row["riot_id"],
+                    "claimed": row["claimed_at"] is not None,
+                    "elo": row["elo"],
+                    "match_count": row["match_count"],
+                }
+            )
+        out.sort(key=lambda r: r["elo"], reverse=True)
+        return out
+
     # ---------- guild config ----------
 
     def get_gated_role(self, guild_id: int) -> int | None:
@@ -260,6 +342,8 @@ class Database:
         external_id: str | None = None,
         source: str = "manual",
         guild_id: int | None = None,
+        score_a: int = 0,
+        score_b: int = 0,
     ) -> int:
         """Insert a match and its per-player stat rows. Returns match id.
 
@@ -267,8 +351,8 @@ class Database:
         """
         with self.conn() as c:
             cur = c.execute(
-                "INSERT INTO matches(rounds, map, notes, external_id, source, guild_id) VALUES (?, ?, ?, ?, ?, ?)",
-                (rounds, map_name, notes, external_id, source, guild_id),
+                "INSERT INTO matches(rounds, map, notes, external_id, source, guild_id, score_a, score_b) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (rounds, map_name, notes, external_id, source, guild_id, score_a, score_b),
             )
             match_id = cur.lastrowid
             c.executemany(
@@ -332,7 +416,7 @@ class Database:
     def all_players(self) -> list[sqlite3.Row]:
         with self.conn() as c:
             return c.execute(
-                "SELECT id, discord_id, riot_id, display_name, claimed_at FROM players"
+                "SELECT id, discord_id, riot_id, display_name, claimed_at, elo FROM players"
             ).fetchall()
 
     def player_tracker_summary(self, player_id: int) -> dict | None:
@@ -385,6 +469,16 @@ class Database:
             if not row:
                 return (None, None)
             return (row["rank_name"], row["rank_tier"])
+
+    def reset_leaderboard(self) -> tuple[int, int]:
+        """Delete all matches and match_stats, reset every player's ELO to default.
+        Returns (matches_deleted, players_reset)."""
+        with self.conn() as c:
+            matches_deleted = c.execute("SELECT COUNT(*) FROM matches").fetchone()[0]
+            players_reset = c.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+            c.execute("DELETE FROM matches")  # cascades to match_stats via FK
+            c.execute(f"UPDATE players SET elo = {DEFAULT_ELO}")
+        return matches_deleted, players_reset
 
     def leaderboard(self, min_rounds: int = 0, include_unclaimed: bool = True) -> list[dict]:
         avg = self.league_avg_adr()
