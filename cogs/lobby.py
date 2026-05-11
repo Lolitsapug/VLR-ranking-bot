@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from db import Database
+from elo import DEFAULT_ELO, balanced_teams
 
 TEAM_SIZE = 5
 LOBBY_SIZE = TEAM_SIZE * 2
@@ -29,15 +30,24 @@ class LobbyState(Enum):
 
 
 class Lobby:
-    def __init__(self, host_id: int, channel_id: int, map_name: str | None = None):
+    def __init__(
+        self,
+        host_id: int,
+        channel_id: int,
+        map_name: str | None = None,
+        balanced: bool = False,
+    ):
         self.host_id = host_id
         self.channel_id = channel_id
         self.map_name = map_name
+        self.balanced = balanced
         self.state = LobbyState.QUEUEING
         self.queue: list[int] = []         # current lobby (capped at LOBBY_SIZE)
         self.waitlist: list[int] = []      # overflow, auto-promoted when this lobby closes
         self.team_a: list[int] = []
         self.team_b: list[int] = []
+        self.team_a_avg_elo: float | None = None
+        self.team_b_avg_elo: float | None = None
         self.message: discord.Message | None = None
 
     # ---------- queue management ----------
@@ -80,18 +90,33 @@ class Lobby:
     def is_full(self) -> bool:
         return len(self.queue) == LOBBY_SIZE
 
-    def start(self, *, randomize: bool = True) -> bool:
-        """Lock the queue into team A/B. Returns False if no one is queued."""
+    def start(
+        self,
+        *,
+        team_a: list[int] | None = None,
+        team_b: list[int] | None = None,
+        team_a_avg_elo: float | None = None,
+        team_b_avg_elo: float | None = None,
+    ) -> bool:
+        """Lock the queue into team A/B. Returns False if no one is queued.
+
+        Pass team_a/team_b explicitly for ELO-balanced splits; omit for random.
+        """
         if self.state != LobbyState.QUEUEING:
             return False
         if not self.queue:
             return False
-        pool = list(self.queue)
-        if randomize:
+        if team_a is not None and team_b is not None:
+            self.team_a = team_a
+            self.team_b = team_b
+        else:
+            pool = list(self.queue)
             random.shuffle(pool)
-        half = len(pool) // 2 + len(pool) % 2  # if odd, team A gets the extra
-        self.team_a = pool[:half]
-        self.team_b = pool[half:]
+            half = len(pool) // 2 + len(pool) % 2  # if odd, team A gets the extra
+            self.team_a = pool[:half]
+            self.team_b = pool[half:]
+        self.team_a_avg_elo = team_a_avg_elo
+        self.team_b_avg_elo = team_b_avg_elo
         self.queue.clear()
         self.state = LobbyState.LIVE
         return True
@@ -136,7 +161,11 @@ class LobbyView(discord.ui.View):
         msg = self.lobby.join(interaction.user.id)
         # Auto-start when full.
         if self.lobby.is_full() and self.lobby.state == LobbyState.QUEUEING:
-            self.lobby.start(randomize=True)
+            if self.lobby.balanced:
+                team_a, team_b, avg_a, avg_b = self.cog._compute_balanced_teams(self.lobby)
+                self.lobby.start(team_a=team_a, team_b=team_b, team_a_avg_elo=avg_a, team_b_avg_elo=avg_b)
+            else:
+                self.lobby.start()
         await self._refresh(interaction)
         await interaction.followup.send(msg, ephemeral=True)
 
@@ -153,6 +182,21 @@ class LobbyCog(commands.Cog):
         self.db = db
         # One active lobby per channel.
         self.lobbies: dict[int, Lobby] = {}
+
+    def _compute_balanced_teams(
+        self, lobby: Lobby
+    ) -> tuple[list[int], list[int], float, float]:
+        """Look up ELOs for all queued Discord users and return ELO-balanced teams.
+        Returns (team_a_ids, team_b_ids, avg_elo_a, avg_elo_b).
+        Players without a linked Riot ID are assigned DEFAULT_ELO.
+        """
+        queue = lobby.queue
+        elos = [self.db.get_elo_for_discord(uid) for uid in queue]
+        team_a, team_b = balanced_teams(queue, elos)
+        id_to_elo = dict(zip(queue, elos))
+        avg_a = sum(id_to_elo[uid] for uid in team_a) / len(team_a) if team_a else DEFAULT_ELO
+        avg_b = sum(id_to_elo[uid] for uid in team_b) / len(team_b) if team_b else DEFAULT_ELO
+        return team_a, team_b, avg_a, avg_b
 
     # Exposed for other cogs (e.g. stats) to query the active lobby.
     def live_lobby_for_channel(self, channel_id: int) -> Lobby | None:
@@ -198,18 +242,17 @@ class LobbyCog(commands.Cog):
                     value=_fmt_ids(guild, lobby.waitlist),
                     inline=False,
                 )
-            embed.set_footer(text="Auto-starts at 10/10. Teams are randomized.")
+            mode = "ELO-balanced" if lobby.balanced else "randomized"
+            embed.set_footer(text=f"Auto-starts at 10/10. Teams will be {mode}.")
         else:
-            embed.add_field(
-                name=f"Team A ({len(lobby.team_a)})",
-                value=_fmt_ids(guild, lobby.team_a),
-                inline=False,
-            )
-            embed.add_field(
-                name=f"Team B ({len(lobby.team_b)})",
-                value=_fmt_ids(guild, lobby.team_b),
-                inline=False,
-            )
+            a_label = f"Team A ({len(lobby.team_a)})"
+            b_label = f"Team B ({len(lobby.team_b)})"
+            if lobby.team_a_avg_elo is not None:
+                a_label += f" — avg ELO {lobby.team_a_avg_elo:.0f}"
+            if lobby.team_b_avg_elo is not None:
+                b_label += f" — avg ELO {lobby.team_b_avg_elo:.0f}"
+            embed.add_field(name=a_label, value=_fmt_ids(guild, lobby.team_a), inline=False)
+            embed.add_field(name=b_label, value=_fmt_ids(guild, lobby.team_b), inline=False)
             if lobby.state == LobbyState.LIVE:
                 embed.set_footer(
                     text="Lobby is live — run /import-match <tracker link> when the custom ends."
@@ -222,9 +265,9 @@ class LobbyCog(commands.Cog):
     # ---------- commands ----------
 
     @app_commands.command(name="lobby", description="Open a Valorant customs lobby in this channel.")
-    @app_commands.describe(map="Optional map name")
+    @app_commands.describe(map="Optional map name", balanced="Balance teams by ELO instead of randomizing (default: False)")
     @app_commands.guild_only()
-    async def lobby(self, interaction: discord.Interaction, map: str | None = None):
+    async def lobby(self, interaction: discord.Interaction, map: str | None = None, balanced: bool = False):
         if not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message("Must be used in a server.", ephemeral=True)
             return
@@ -242,7 +285,12 @@ class LobbyCog(commands.Cog):
             )
             return
 
-        lobby = Lobby(host_id=interaction.user.id, channel_id=interaction.channel_id, map_name=map)
+        lobby = Lobby(
+            host_id=interaction.user.id,
+            channel_id=interaction.channel_id,
+            map_name=map,
+            balanced=balanced,
+        )
         self.lobbies[interaction.channel_id] = lobby
         view = LobbyView(self, lobby)
         embed = self.render_embed(lobby, interaction.guild)
@@ -273,7 +321,11 @@ class LobbyCog(commands.Cog):
         if not lobby.queue:
             await interaction.response.send_message("Queue is empty.", ephemeral=True)
             return
-        lobby.start(randomize=True)
+        if lobby.balanced:
+            team_a, team_b, avg_a, avg_b = self._compute_balanced_teams(lobby)
+            lobby.start(team_a=team_a, team_b=team_b, team_a_avg_elo=avg_a, team_b_avg_elo=avg_b)
+        else:
+            lobby.start()
         if lobby.message is not None:
             view = LobbyView(self, lobby)
             for child in view.children:
@@ -284,8 +336,9 @@ class LobbyCog(commands.Cog):
                 )
             except discord.HTTPException:
                 pass
+        mode = "ELO-balanced" if lobby.balanced else "randomized"
         await interaction.response.send_message(
-            f"Lobby force-started with {len(lobby.lobby_player_ids())} player(s) — teams randomized."
+            f"Lobby force-started with {len(lobby.lobby_player_ids())} player(s) — teams {mode}."
         )
 
     @app_commands.command(name="set-role", description="Set the role allowed to create/force-start lobbies.")
@@ -339,7 +392,10 @@ class LobbyCog(commands.Cog):
         if not promoted:
             return 0
         new_lobby = Lobby(
-            host_id=lobby.host_id, channel_id=channel_id, map_name=lobby.map_name
+            host_id=lobby.host_id,
+            channel_id=channel_id,
+            map_name=lobby.map_name,
+            balanced=lobby.balanced,
         )
         new_lobby.queue = promoted[:LOBBY_SIZE]
         new_lobby.waitlist = promoted[LOBBY_SIZE:]
